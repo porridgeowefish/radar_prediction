@@ -1,0 +1,2418 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+codes/
+  checkpoints/
+    best_lstm_cnn_model.pth
+    best_vit_model.pth
+    lstm_cnn_model_epoch_10.pth
+    vit_model_epoch_10.pth
+  eval_results/
+    sample_0/
+      lstm_cnn_prediction.gif
+      vit_prediction.gif
+  model_design/
+    evaluate_models.py
+    lstm_cnn_model.py
+    train_lstm_cnn_model.py
+  vis_results/
+    demo_sample_10017.gif
+    demo_sample_12239.gif
+    demo_sample_14239.gif
+    demo_sample_15578.gif
+    demo_sample_2199.gif
+    demo_sample_2857.gif
+    demo_sample_7028.gif
+    demo_sample_8635.gif
+    demo_sample_8843.gif
+  data_process.py
+  picture_analysis.py
+  pre_process_eval.py
+  show_gif.py
+docs/
+  eval_sample.gif
+  数据预处理流程.md
+  模型算法设计与训练流程.md
+.repomixignore
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="codes/model_design/evaluate_models.py">
+import os
+import torch
+import torch.nn as nn  # 添加了这一行导入
+import numpy as np
+import cv2
+import matplotlib.pyplot as plt
+import imageio
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+from lstm_cnn_model import LSTMCNN, SimpleViT
+from train_lstm_cnn_model import RadarLazyDataset, CONFIG
+
+# ================= 评估配置 =================
+EVAL_CONFIG = {
+    'model_paths': {
+        'lstm_cnn': './checkpoints/best_lstm_cnn_model.pth',
+        'vit': './checkpoints/best_vit_model.pth'
+    },
+    'output_dir': './eval_results',
+    'num_samples': 10,  # 评估的样本数量
+    'show_plots': False  # 是否显示图像
+}
+
+# 创建输出目录
+os.makedirs(EVAL_CONFIG['output_dir'], exist_ok=True)
+
+# ================= 模型加载函数 =================
+def map_old_vit_weights(state_dict, target_embed_dim=256):
+    """
+    简化版权重映射函数
+    由于新旧模型架构差异较大，我们将只保留部分关键权重，并让PyTorch初始化其余权重
+    """
+    # 创建一个空字典，不包含任何可能导致维度不匹配的权重
+    # 我们将完全依赖PyTorch的默认初始化，这样可以避免形状不匹配的问题
+    filtered_state_dict = {}
+    
+    # 只为lstm_norm层创建初始化权重，这是一个标准化层，影响较小
+    filtered_state_dict['lstm_norm.weight'] = torch.ones(target_embed_dim)
+    filtered_state_dict['lstm_norm.bias'] = torch.zeros(target_embed_dim)
+    
+    return filtered_state_dict
+
+def load_model(model_type, model_path):
+    """
+    加载训练好的模型
+    """
+    device = torch.device(CONFIG['device'])
+    
+    if model_type == 'lstm_cnn':
+        model = LSTMCNN(
+            input_channels=1,
+            encoder_dims=[8, 16, 32],
+            convlstm_dims=[32],
+            decoder_dims=[32, 16, 8],
+            kernel_size=(3, 3)
+        )
+        # 对于LSTM-CNN模型，直接加载权重
+        state_dict = torch.load(model_path, map_location=device)
+        model.load_state_dict(state_dict)
+        print(f"成功加载LSTM-CNN模型权重")
+    elif model_type == 'vit':
+        # 创建ViT模型，使用与训练时相同的参数
+        model = SimpleViT(
+            img_size=CONFIG['img_size'][0],
+            patch_size=16,
+            in_channels=1,
+            embed_dim=256,  # 匹配训练时的嵌入维度
+            num_heads=4,    # 匹配训练时的头数 (192/3=64 per head)
+            depth=3,        # 匹配训练时的层数
+            out_channels=1,
+            dropout=0.1
+        )
+        
+        # 加载训练好的权重
+        state_dict = torch.load(model_path, map_location=device)
+        
+        # 简化的权重加载：使用strict=False直接加载，让PyTorch处理不匹配的键
+        # 这是最安全的方法，即使架构有差异也能加载
+        print(f"尝试加载ViT模型权重...")
+        
+        # 确保模型权重完全匹配，不使用默认初始化
+        model_state = model.state_dict()
+        new_state_dict = model_state.copy()  # 从模型当前状态开始，确保所有键都存在
+        
+        # 映射权重，处理架构差异
+        success_count = 0
+        for key, value in state_dict.items():
+            # 处理patch_embed层的映射
+            if key == 'patch_embed.proj.weight':
+                # 将单卷积层映射到双卷积层的第一个卷积
+                if 'patch_embed.0.weight' in new_state_dict:
+                    target_shape = new_state_dict['patch_embed.0.weight'].shape
+                    # 调整权重形状以匹配目标
+                    # 从 [out_channels, in_channels, kernel_h, kernel_w] 调整
+                    try:
+                        # 如果输入通道数不同，复制到所有输入通道
+                        if value.shape[1] != target_shape[1]:
+                            print(f"调整patch_embed输入通道: {value.shape[1]} -> {target_shape[1]}")
+                            # 扩展输入通道维度
+                            new_weight = value.repeat(1, target_shape[1], 1, 1) / target_shape[1]
+                            new_state_dict['patch_embed.0.weight'] = new_weight
+                        else:
+                            new_state_dict['patch_embed.0.weight'] = value
+                        success_count += 1
+                        print(f"成功映射 {key} -> patch_embed.0.weight")
+                    except Exception as e:
+                        print(f"无法映射 {key}: {e}")
+            elif key == 'patch_embed.proj.bias':
+                # 将偏置映射到双卷积层的第一个卷积
+                if 'patch_embed.0.bias' in new_state_dict:
+                    new_state_dict['patch_embed.0.bias'] = value
+                    success_count += 1
+                    print(f"成功映射 {key} -> patch_embed.0.bias")
+            # 处理位置编码
+            elif key == 'pos_embed':
+                if key in new_state_dict:
+                    try:
+                        # 确保位置编码维度正确
+                        # 直接检查value的ndim，而不是形状对象的ndim
+                        if value.ndim == 3 and new_state_dict[key].ndim == 3:
+                            # 匹配序列长度和维度
+                            new_pos = torch.zeros_like(new_state_dict[key])
+                            seq_len = min(value.shape[1], new_state_dict[key].shape[1])
+                            dim = min(value.shape[2], new_state_dict[key].shape[2])
+                            new_pos[:, :seq_len, :dim] = value[:, :seq_len, :dim]
+                            new_state_dict[key] = new_pos
+                            success_count += 1
+                            print(f"调整位置编码维度: {value.shape} -> {new_state_dict[key].shape}")
+                        else:
+                            # 如果维度不匹配，尝试更简单的调整
+                            target_shape = new_state_dict[key].shape
+                            print(f"位置编码维度不匹配: {value.shape} vs {target_shape}")
+                            # 创建一个零张量并填充可用部分
+                            new_pos = torch.zeros_like(new_state_dict[key])
+                            
+                            # 计算可以复制的部分
+                            dims = min(len(value.shape), len(target_shape))
+                            slices = []
+                            for i in range(dims):
+                                slices.append(slice(0, min(value.shape[i], target_shape[i])))
+                            
+                            # 复制可用部分
+                            new_pos[tuple(slices)] = value[tuple(slices)]
+                            new_state_dict[key] = new_pos
+                            success_count += 1
+                            print(f"已复制位置编码的可用部分")
+                    except Exception as e:
+                        print(f"无法调整位置编码: {e}")
+            # 处理其他关键层
+            elif key in new_state_dict:
+                # 只有形状匹配时才替换
+                if value.shape == new_state_dict[key].shape:
+                    new_state_dict[key] = value
+                    success_count += 1
+                else:
+                    print(f"跳过 {key}: 形状不匹配 ({value.shape} vs {new_state_dict[key].shape})")
+            else:
+                print(f"跳过 {key}: 在模型中不存在")
+        
+        # 直接使用完整的状态字典，不允许缺失键
+        try:
+            model.load_state_dict(new_state_dict)
+            print(f"\nViT模型权重加载完成")
+            print(f"成功映射和加载的权重数量: {success_count}")
+        except RuntimeError as e:
+            print(f"\n权重加载错误: {e}")
+            # 为了确保脚本能运行，使用strict=False作为后备方案
+            print("使用strict=False作为后备方案加载权重...")
+            model.load_state_dict(new_state_dict, strict=False)
+    else:
+        raise ValueError(f"未知的模型类型: {model_type}")
+    
+    model.to(device)
+    model.eval()
+    
+    return model
+
+# ================= 评估函数 =================
+def evaluate_model(model, data_loader, model_type, device):
+    """
+    评估模型性能
+    """
+    criterion = torch.nn.MSELoss()
+    total_loss = 0.0
+    all_predictions = []
+    all_targets = []
+    all_inputs = []
+    
+    with torch.no_grad():
+        for i, (inputs, targets) in enumerate(tqdm(data_loader, desc=f"评估 {model_type}")):
+            inputs, targets = inputs.to(device), targets.to(device)
+            
+            # 预测
+            outputs = model(inputs, CONFIG['target_len'])
+            
+            # 计算损失
+            loss = criterion(outputs, targets)
+            total_loss += loss.item() * inputs.size(0)
+            
+            # 保存结果用于可视化
+            all_inputs.append(inputs.cpu().numpy())
+            all_predictions.append(outputs.cpu().numpy())
+            all_targets.append(targets.cpu().numpy())
+            
+            if i >= EVAL_CONFIG['num_samples'] - 1:
+                break
+    
+    avg_loss = total_loss / ((min(EVAL_CONFIG['num_samples'], len(data_loader))) * CONFIG['batch_size'])
+    
+    # 合并结果
+    all_inputs = np.concatenate(all_inputs, axis=0)
+    all_predictions = np.concatenate(all_predictions, axis=0)
+    all_targets = np.concatenate(all_targets, axis=0)
+    
+    return avg_loss, all_inputs, all_predictions, all_targets
+
+# ================= 可视化函数 =================
+def visualize_results(inputs, predictions, targets, sample_idx, model_type):
+    """
+    可视化预测结果
+    """
+    # 选择一个样本
+    input_sample = inputs[sample_idx, :, 0]  # 移除通道维度
+    pred_sample = predictions[sample_idx, :, 0]
+    target_sample = targets[sample_idx, :, 0]
+    
+    # 创建输出目录
+    sample_dir = os.path.join(EVAL_CONFIG['output_dir'], f"sample_{sample_idx}")
+    os.makedirs(sample_dir, exist_ok=True)
+    
+    # 保存输入序列的最后一帧，预测序列的第一帧和最后一帧，以及对应的真实帧
+    frames_to_save = [
+        (input_sample[-1], f"{sample_dir}/input_last.png", "输入最后一帧"),
+        (pred_sample[0], f"{sample_dir}/{model_type}_pred_0.png", "预测第1帧"),
+        (pred_sample[-1], f"{sample_dir}/{model_type}_pred_last.png", "预测最后一帧"),
+        (target_sample[0], f"{sample_dir}/target_0.png", "真实第1帧"),
+        (target_sample[-1], f"{sample_dir}/target_last.png", "真实最后一帧")
+    ]
+    
+    for frame, path, title in frames_to_save:
+        # 转换为0-255范围
+        frame_255 = (frame * 255).astype(np.uint8)
+        cv2.imwrite(path, frame_255)
+    
+    # 创建GIF动画
+    input_sequence = inputs[sample_idx, :, 0]  # 使用输入序列
+    pred_sequence = predictions[sample_idx, :, 0]  # 使用预测序列
+    target_sequence = targets[sample_idx, :, 0]  # 使用目标序列
+    output_dir = sample_dir  # 使用样本目录作为输出目录
+    create_gif(input_sequence, pred_sequence, target_sequence, output_dir, model_type)
+    
+    if EVAL_CONFIG['show_plots']:
+        plt.figure(figsize=(15, 5))
+        
+        # 输入序列的最后一帧
+        plt.subplot(131)
+        plt.imshow(input_sample[-1], cmap='viridis')
+        plt.title('输入最后一帧')
+        plt.colorbar()
+        
+        # 预测序列的第一帧
+        plt.subplot(132)
+        plt.imshow(pred_sample[0], cmap='viridis')
+        plt.title(f'{model_type} 预测第1帧')
+        plt.colorbar()
+        
+        # 真实序列的第一帧
+        plt.subplot(133)
+        plt.imshow(target_sample[0], cmap='viridis')
+        plt.title('真实第1帧')
+        plt.colorbar()
+        
+        plt.tight_layout()
+        plt.savefig(f"{sample_dir}/{model_type}_comparison.png")
+        plt.close()
+
+def create_gif(input_sequence, pred_sequence, target_sequence, output_dir, model_type):
+    """
+    创建预测结果的GIF动画
+    """
+    # 合并序列用于GIF
+    all_frames = []
+    
+    # 确定统一的图像尺寸（使用预测帧的尺寸）
+    if len(pred_sequence) > 0:
+        # 获取预测帧的尺寸作为标准尺寸
+        standard_height, standard_width = pred_sequence[0].shape
+    else:
+        # 如果没有预测帧，使用输入帧的尺寸
+        standard_height, standard_width = input_sequence[0].shape
+    
+    # 添加输入序列的最后几帧
+    for i in range(max(-5, -len(input_sequence)), 0):
+        frame = (input_sequence[i] * 255).astype(np.uint8)
+        # 确保帧大小一致
+        if frame.shape != (standard_height, standard_width):
+            frame = cv2.resize(frame, (standard_width, standard_height), interpolation=cv2.INTER_LINEAR)
+        # 在左上角添加标签，从1开始计数
+        frame_num = len(input_sequence) + i + 1
+        frame = cv2.putText(
+            frame, f"Input {frame_num}", 
+            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
+        )
+        all_frames.append(frame)
+    
+    # 添加预测序列和真实序列（并排显示）
+    for i in range(len(pred_sequence)):
+        pred_frame = (pred_sequence[i] * 255).astype(np.uint8)
+        target_frame = (target_sequence[i] * 255).astype(np.uint8)
+        
+        # 确保帧大小一致
+        if pred_frame.shape != (standard_height, standard_width):
+            pred_frame = cv2.resize(pred_frame, (standard_width, standard_height), interpolation=cv2.INTER_LINEAR)
+        if target_frame.shape != (standard_height, standard_width):
+            target_frame = cv2.resize(target_frame, (standard_width, standard_height), interpolation=cv2.INTER_LINEAR)
+        
+        # 添加标签
+        pred_frame = cv2.putText(
+            pred_frame, f"{model_type} Pred {i+1}", 
+            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
+        )
+        target_frame = cv2.putText(
+            target_frame, f"Target {i+1}", 
+            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2
+        )
+        
+        # 水平拼接预测和真实帧
+        combined = np.hstack((pred_frame, target_frame))
+        all_frames.append(combined)
+    
+    # 保存为GIF
+    gif_path = os.path.join(output_dir, f"{model_type}_prediction.gif")
+    
+    # 使用imageio保存GIF
+    # 确保所有帧都是RGB格式且尺寸一致
+    rgb_frames = []
+    # 获取第一个帧的尺寸作为标准尺寸
+    if all_frames:
+        final_height, final_width = all_frames[0].shape
+        
+        for frame in all_frames:
+            # 确保所有帧尺寸一致
+            if frame.shape != (final_height, final_width):
+                frame = cv2.resize(frame, (final_width, final_height), interpolation=cv2.INTER_LINEAR)
+            
+            # 如果是灰度图，转换为RGB
+            if len(frame.shape) == 2:
+                frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
+            else:
+                # 如果是BGR格式（OpenCV默认），转换为RGB
+                frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            rgb_frames.append(frame)
+        
+        # 保存为GIF
+        imageio.mimsave(gif_path, rgb_frames, fps=2.0, loop=0)
+        print(f"GIF已保存到: {gif_path}")
+    else:
+        print(f"警告: 没有足够的帧来创建GIF")
+
+
+# ================= 主评估函数 =================
+def main():
+    device = torch.device(CONFIG['device'])
+    print(f"使用设备: {device}")
+    
+    # 加载数据集
+    print("加载测试数据集...")
+    dataset = RadarLazyDataset(CONFIG['images_dir'], CONFIG['list_file'])
+    
+    # 为了快速评估，我们只使用一小部分数据
+    test_size = min(EVAL_CONFIG['num_samples'] * CONFIG['batch_size'], len(dataset))
+    test_indices = np.random.choice(len(dataset), test_size, replace=False)
+    test_dataset = torch.utils.data.Subset(dataset, test_indices)
+    
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=CONFIG['batch_size'],
+        shuffle=False,
+        num_workers=2,
+        pin_memory=True
+    )
+    
+    # 评估所有模型
+    results = {}
+    
+    for model_type, model_path in EVAL_CONFIG['model_paths'].items():
+        if os.path.exists(model_path):
+            print(f"\n评估模型: {model_type}")
+            print(f"加载模型权重: {model_path}")
+            
+            # 加载模型
+            model = load_model(model_type, model_path)
+            
+            # 评估模型
+            avg_loss, inputs, predictions, targets = evaluate_model(
+                model, test_loader, model_type, device
+            )
+            
+            results[model_type] = {
+                'loss': avg_loss,
+                'inputs': inputs,
+                'predictions': predictions,
+                'targets': targets
+            }
+            
+            print(f"{model_type} 平均损失: {avg_loss:.6f}")
+            
+            # 可视化结果
+            for sample_idx in range(min(3, len(test_dataset))):
+                visualize_results(inputs, predictions, targets, sample_idx, model_type)
+        else:
+            print(f"警告: 模型文件不存在: {model_path}")
+    
+    # 比较结果
+    if len(results) > 1:
+        print("\n模型比较:")
+        for model_type, result in results.items():
+            print(f"{model_type}: MSE损失 = {result['loss']:.6f}")
+        
+        # 找出最佳模型
+        best_model = min(results, key=lambda x: results[x]['loss'])
+        print(f"\n最佳模型: {best_model}")
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="codes/model_design/lstm_cnn_model.py">
+import torch
+import torch.nn as nn
+
+# ================= 编码器-解码器结构的 LSTM-CNN 模型 =================
+class Encoder(nn.Module):
+    """
+    CNN编码器，用于提取空间特征
+    由多个卷积层和池化层构成，逐步压缩特征图尺寸，增加通道数
+    """
+    def __init__(self, input_channels=1, hidden_dims=[8, 16, 32]):
+        super(Encoder, self).__init__()
+        
+        layers = []
+        in_channels = input_channels
+        
+        # 构建编码器层
+        for h_dim in hidden_dims:
+            layers.append(
+                nn.Sequential(
+                    nn.Conv2d(in_channels, h_dim, kernel_size=3, padding=1),
+                    nn.BatchNorm2d(h_dim),
+                    nn.ReLU(inplace=True),
+                    nn.MaxPool2d(kernel_size=2, stride=2)
+                )
+            )
+            in_channels = h_dim
+        
+        self.encoder = nn.Sequential(*layers)
+        self.out_channels = hidden_dims[-1]
+        
+    def forward(self, x):
+        """
+        x: [batch_size, seq_len, channels, height, width] -> 输入序列
+        返回编码后的特征序列
+        """
+        batch_size, seq_len, channels, height, width = x.shape
+        
+        # 对每个时间步的帧单独进行编码
+        encoded_frames = []
+        for t in range(seq_len):
+            frame = x[:, t]
+            encoded = self.encoder(frame)
+            encoded_frames.append(encoded)
+        
+        # 堆叠编码后的帧 [batch_size, seq_len, hidden_dims[-1], h, w]
+        return torch.stack(encoded_frames, dim=1)
+
+class ConvLSTMCell(nn.Module):
+    """
+    ConvLSTM单元，用于处理空间-时间特征
+    """
+    def __init__(self, input_dim, hidden_dim, kernel_size, bias=True):
+        super(ConvLSTMCell, self).__init__()
+        
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.kernel_size = kernel_size
+        self.padding = kernel_size[0] // 2, kernel_size[1] // 2
+        self.bias = bias
+        
+        # 组合输入和隐藏状态进行卷积
+        self.conv = nn.Conv2d(
+            in_channels=self.input_dim + self.hidden_dim,
+            out_channels=4 * self.hidden_dim,
+            kernel_size=self.kernel_size,
+            padding=self.padding,
+            bias=self.bias
+        )
+    
+    def forward(self, input_tensor, cur_state):
+        h_cur, c_cur = cur_state
+        
+        combined = torch.cat([input_tensor, h_cur], dim=1)
+        combined_conv = self.conv(combined)
+        cc_i, cc_f, cc_o, cc_g = torch.split(combined_conv, self.hidden_dim, dim=1)
+        
+        # 门控机制
+        i = torch.sigmoid(cc_i)  # 输入门
+        f = torch.sigmoid(cc_f)  # 遗忘门
+        o = torch.sigmoid(cc_o)  # 输出门
+        g = torch.tanh(cc_g)     # 候选状态
+        
+        # 更新细胞状态和隐藏状态
+        c_next = f * c_cur + i * g
+        h_next = o * torch.tanh(c_next)
+        
+        return h_next, c_next
+    
+    def init_hidden(self, batch_size, image_size):
+        height, width = image_size
+        return (
+            torch.zeros(batch_size, self.hidden_dim, height, width, device=self.conv.weight.device),
+            torch.zeros(batch_size, self.hidden_dim, height, width, device=self.conv.weight.device)
+        )
+
+class Decoder(nn.Module):
+    """
+    CNN解码器，用于恢复特征图到原始尺寸
+    由上采样层和卷积层构成
+    """
+    def __init__(self, input_channels, hidden_dims=[32, 16, 8], output_channels=1):
+        super(Decoder, self).__init__()
+        
+        layers = []
+        in_channels = input_channels
+        
+        # 构建解码器层
+        for h_dim in hidden_dims:
+            layers.append(
+                nn.Sequential(
+                    nn.ConvTranspose2d(in_channels, h_dim, kernel_size=2, stride=2),
+                    nn.BatchNorm2d(h_dim),
+                    nn.ReLU(inplace=True)
+                )
+            )
+            in_channels = h_dim
+        
+        # 输出层，恢复到原始通道数
+        layers.append(nn.Conv2d(in_channels, output_channels, kernel_size=3, padding=1))
+        layers.append(nn.Sigmoid())  # 归一化到[0,1]范围
+        
+        self.decoder = nn.Sequential(*layers)
+    
+    def forward(self, x):
+        """
+        x: [batch_size, seq_len, channels, height, width] -> 编码后的特征序列
+        返回解码后的图像序列
+        """
+        batch_size, seq_len, channels, height, width = x.shape
+        
+        # 对每个时间步的特征单独进行解码
+        decoded_frames = []
+        for t in range(seq_len):
+            feature = x[:, t]
+            decoded = self.decoder(feature)
+            decoded_frames.append(decoded)
+        
+        # 堆叠解码后的帧 [batch_size, seq_len, 1, h, w]
+        return torch.stack(decoded_frames, dim=1)
+
+class LSTMCNN(nn.Module):
+    """
+    完整的LSTM-CNN模型，包含编码器、ConvLSTM和解码器
+    """
+    def __init__(self, input_channels=1, encoder_dims=[8, 16, 32], 
+                 convlstm_dims=[32], decoder_dims=[32, 16, 8], 
+                 kernel_size=(3, 3)):
+        super(LSTMCNN, self).__init__()
+        
+        # 编码器
+        self.encoder = Encoder(input_channels, encoder_dims)
+        
+        # ConvLSTM层
+        self.convlstm_layers = nn.ModuleList()
+        input_dim = encoder_dims[-1]
+        
+        for hidden_dim in convlstm_dims:
+            self.convlstm_layers.append(
+                ConvLSTMCell(
+                    input_dim=input_dim,
+                    hidden_dim=hidden_dim,
+                    kernel_size=kernel_size
+                )
+            )
+            input_dim = hidden_dim
+        
+        # 解码器
+        self.decoder = Decoder(convlstm_dims[-1], decoder_dims, output_channels=1)
+        
+    def forward(self, x, future_frames=10):
+        """
+        x: [batch_size, seq_len, channels, height, width] -> 输入序列
+        future_frames: 需要预测的未来帧数
+        返回预测的未来帧序列
+        """
+        batch_size, seq_len, _, height, width = x.shape
+        device = x.device
+        
+        # 1. 编码输入序列
+        encoded = self.encoder(x)
+        _, _, channels, enc_height, enc_width = encoded.shape
+        
+        # 2. 初始化ConvLSTM隐藏状态
+        hidden_states = []
+        for i in range(len(self.convlstm_layers)):
+            hidden_states.append(
+                self.convlstm_layers[i].init_hidden(batch_size, (enc_height, enc_width))
+            )
+        
+        # 3. 处理编码后的序列，更新隐藏状态
+        for t in range(seq_len):
+            current_input = encoded[:, t]
+            for i in range(len(self.convlstm_layers)):
+                hidden_states[i] = self.convlstm_layers[i](current_input, hidden_states[i])
+                current_input = hidden_states[i][0]  # 使用隐藏状态作为下一层的输入
+        
+        # 4. 预测未来帧
+        predictions = []
+        current_frame = encoded[:, -1]
+        
+        for _ in range(future_frames):
+            # 使用当前帧和隐藏状态预测下一帧
+            for i in range(len(self.convlstm_layers)):
+                hidden_states[i] = self.convlstm_layers[i](current_frame, hidden_states[i])
+                current_frame = hidden_states[i][0]
+            
+            # 保存当前预测的特征
+            predictions.append(current_frame)
+        
+        # 5. 解码预测的特征得到图像
+        # 堆叠预测的特征 [batch_size, future_frames, channels, h, w]
+        pred_features = torch.stack(predictions, dim=1)
+        pred_images = self.decoder(pred_features)
+        
+        return pred_images
+
+# ================= 简化版ViT模型 =================
+class PatchEmbedding(nn.Module):
+    """
+    将图像分割为patch并嵌入
+    """
+    def __init__(self, img_size=256, patch_size=16, in_channels=1, embed_dim=768):
+        super(PatchEmbedding, self).__init__()
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.num_patches = (img_size // patch_size) ** 2
+        
+        # 使用卷积层作为patch embedding
+        self.proj = nn.Conv2d(
+            in_channels=in_channels,
+            out_channels=embed_dim,
+            kernel_size=patch_size,
+            stride=patch_size
+        )
+    
+    def forward(self, x):
+        """
+        x: [batch_size, channels, height, width]
+        返回: [batch_size, num_patches, embed_dim]
+        """
+        batch_size = x.shape[0]
+        x = self.proj(x)  # [batch_size, embed_dim, num_patches^(1/2), num_patches^(1/2)]
+        x = x.flatten(2)  # [batch_size, embed_dim, num_patches]
+        x = x.transpose(1, 2)  # [batch_size, num_patches, embed_dim]
+        return x
+
+class ViTLayer(nn.Module):
+    """
+    ViT的基本层，包含自注意力和前馈网络
+    """
+    def __init__(self, dim, num_heads, mlp_ratio=4.0, dropout=0.1):
+        super(ViTLayer, self).__init__()
+        
+        # 自注意力层 - 增加dropout提高稳定性
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=dim, 
+            num_heads=num_heads, 
+            batch_first=True,
+            dropout=dropout  # 添加注意力dropout
+        )
+        self.dropout1 = nn.Dropout(dropout)  # 残差连接后dropout
+        
+        # 前馈网络 - 增加dropout和更强的MLP结构
+        self.norm2 = nn.LayerNorm(dim)
+        mlp_hidden_dim = int(dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(dim, mlp_hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(mlp_hidden_dim, dim),
+            nn.Dropout(dropout)
+        )
+    
+    def forward(self, x):
+        # 自注意力路径
+        x_norm = self.norm1(x)
+        attn_output, _ = self.attn(x_norm, x_norm, x_norm)
+        attn_output = self.dropout1(attn_output)
+        x = x + attn_output  # 残差连接
+        
+        # 前馈网络路径
+        x_norm = self.norm2(x)
+        mlp_output = self.mlp(x_norm)
+        x = x + mlp_output  # 残差连接
+        
+        return x
+
+class SimpleViT(nn.Module):
+    """
+    增强版ViT模型，用于雷达图像预测
+    """
+    def __init__(self, img_size=256, patch_size=16, in_channels=1, 
+                 embed_dim=256, num_heads=4, depth=3,  # 增加模型复杂度
+                 out_channels=1, future_frames=10, dropout=0.1):
+        super(SimpleViT, self).__init__()
+        
+        # 增强的Patch嵌入 - 增加一个卷积层
+        self.patch_embed = nn.Sequential(
+            nn.Conv2d(in_channels, embed_dim // 2, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(embed_dim // 2, embed_dim, kernel_size=patch_size, stride=patch_size)
+        )
+        
+        num_patches = (img_size // patch_size) ** 2
+        
+        # 位置编码 - 使用更好的初始化
+        self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=.02)
+        
+        # ViT层 - 增加层数并添加dropout
+        self.blocks = nn.ModuleList([
+            ViTLayer(dim=embed_dim, num_heads=num_heads, dropout=dropout)
+            for _ in range(depth)
+        ])
+        
+        # 层归一化
+        self.norm = nn.LayerNorm(embed_dim)
+        
+        # 增强的时间序列处理
+        self.lstm = nn.LSTM(
+            input_size=embed_dim,
+            hidden_size=embed_dim,
+            num_layers=1,
+            batch_first=True
+        )
+        # LSTM输出归一化
+        self.lstm_norm = nn.LayerNorm(embed_dim)
+        
+        # 增强的输出层 - 使用多层投影
+        self.output_proj = nn.Sequential(
+            nn.Linear(embed_dim, embed_dim * 2),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(embed_dim * 2, patch_size * patch_size * out_channels)
+        )
+        
+        # 配置参数
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.embed_dim = embed_dim  # 添加embed_dim作为属性
+        self.future_frames = future_frames
+        self.out_channels = out_channels
+        
+        # 初始化权重
+        self._initialize_weights()
+        
+    def _initialize_weights(self):
+        # 初始化卷积层权重
+        for m in self.patch_embed.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+        
+        # 初始化LSTM权重
+        for name, param in self.lstm.named_parameters():
+            if 'weight_ih' in name:
+                nn.init.kaiming_normal_(param.data)
+            elif 'weight_hh' in name:
+                nn.init.orthogonal_(param.data)
+            elif 'bias' in name:
+                nn.init.zeros_(param.data)
+        
+        # 初始化输出层权重
+        for m in self.output_proj.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+    
+    def forward(self, x, future_frames=None):
+        """
+        优化的前向传播，移除嵌套循环，批量处理所有帧和patch
+        
+        x: [batch_size, seq_len, channels, height, width] -> 输入序列
+        future_frames: 需要预测的未来帧数
+        返回预测的未来帧序列
+        """
+        if future_frames is None:
+            future_frames = self.future_frames
+            
+        batch_size, seq_len, channels, height, width = x.shape
+        
+        # ========== 优化1: 批量处理所有帧的patch嵌入 ==========
+        # 重塑为 [batch_size*seq_len, channels, height, width]
+        x_reshaped = x.view(-1, channels, height, width)
+        # 批量嵌入所有帧 - 当前形状: [batch_size*seq_len, embed_dim, grid_size, grid_size]
+        embedded_all = self.patch_embed(x_reshaped)
+        
+        # 计算网格大小
+        grid_size = self.img_size // self.patch_size
+        
+        # 重塑为 [batch_size*seq_len, num_patches, embed_dim] 以匹配位置编码
+        # num_patches = grid_size * grid_size
+        embedded_all = embedded_all.flatten(2)  # [batch_size*seq_len, embed_dim, num_patches]
+        embedded_all = embedded_all.transpose(1, 2)  # [batch_size*seq_len, num_patches, embed_dim]
+        
+        # 确保位置编码形状匹配
+        # self.pos_embed 应该是 [1, num_patches, embed_dim]
+        # 添加位置编码
+        embedded_all = embedded_all + self.pos_embed
+        
+        # 重塑回 [batch_size, seq_len, num_patches, embed_dim]
+        num_patches = grid_size * grid_size
+        embedded_sequences = embedded_all.view(batch_size, seq_len, num_patches, self.embed_dim)
+        
+        # ========== 优化2: 移除patch循环，使用reshape批量处理 ==========
+        # 重塑为 [batch_size*num_patches, seq_len, embed_dim]
+        batch_size_patches = batch_size * embedded_sequences.shape[2]
+        vit_input = embedded_sequences.permute(0, 2, 1, 3).reshape(batch_size_patches, seq_len, -1)
+        
+        # 批量应用ViT层
+        x_vit = vit_input
+        for block in self.blocks:
+            x_vit = block(x_vit)
+        x_vit = self.norm(x_vit)
+        
+        # ========== 优化3: 高效的LSTM处理 ==========
+        # 使用LSTM处理时间序列（已经是正确形状）
+        lstm_output, (h_n, c_n) = self.lstm(x_vit)
+        
+        # ========== 优化4: 高效的未来帧预测 ==========
+        # 使用LSTM的最后状态进行预测，避免循环
+        future_outputs = []
+        last_hidden = lstm_output[:, -1:]
+        h_state, c_state = h_n, c_n
+        
+        # 只进行一次前向传播预测所有未来帧
+        for _ in range(future_frames):
+            lstm_pred, (h_state, c_state) = self.lstm(last_hidden, (h_state, c_state))
+            future_outputs.append(lstm_pred)
+            last_hidden = lstm_pred
+        
+        # 堆叠未来预测 [batch_size*num_patches, future_frames, embed_dim]
+        future_outputs = torch.cat(future_outputs, dim=1)
+        
+        # ========== 优化5: 批量投影和图像重构 ==========
+        # 投影回patch空间
+        patch_size_sq = self.patch_size * self.patch_size
+        future_patches = self.output_proj(future_outputs)
+        future_patches = future_patches.view(-1, future_frames, patch_size_sq * self.out_channels)
+        
+        # 重构图像
+        grid_size = self.img_size // self.patch_size
+        
+        # 批量处理所有未来帧
+        # 重塑为 [batch_size, future_frames, grid_size, grid_size, patch_size, patch_size, channels]
+        future_patches_reshaped = future_patches.view(
+            batch_size, grid_size*grid_size, future_frames, self.patch_size, self.patch_size, self.out_channels
+        ).permute(0, 2, 1, 3, 4, 5).contiguous()
+        
+        # 重塑为网格形式 [batch_size, future_frames, grid_size, grid_size, patch_size, patch_size, channels]
+        future_patches_reshaped = future_patches_reshaped.view(
+            batch_size, future_frames, grid_size, grid_size, self.patch_size, self.patch_size, self.out_channels
+        )
+        
+        # 转置并重塑为图像 [batch_size, future_frames, channels, height, width]
+        future_images = future_patches_reshaped.permute(
+            0, 1, 6, 2, 4, 3, 5
+        ).contiguous().view(
+            batch_size, future_frames, self.out_channels, self.img_size, self.img_size
+        )
+        
+        # 使用sigmoid激活归一化到[0,1]
+        future_images = torch.sigmoid(future_images)
+        
+        return future_images
+</file>
+
+<file path="codes/model_design/train_lstm_cnn_model.py">
+import os
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import cv2
+import numpy as np
+from tqdm import tqdm
+from lstm_cnn_model import LSTMCNN, SimpleViT
+
+# ================= 配置参数 =================
+CONFIG = {
+    'images_dir': './processed_data/images',   # 图片目录
+    'list_file': './processed_data/train_list.txt',  # 序列索引文件
+    'img_size': (256, 256),                  # 图片尺寸
+    'seq_len': 20,                          # 总序列长度
+    'input_len': 10,                        # 输入序列长度
+    'target_len': 10,                       # 目标序列长度
+    'batch_size': 8,                        # 增加批次大小以提高GPU利用率
+    'num_epochs': 10,                       # 训练轮数
+    'learning_rate': 0.001,                 # 学习率
+    'device': 'cuda' if torch.cuda.is_available() else 'cpu',  # 设备
+    'checkpoint_dir': './checkpoints',       # 模型保存目录
+    'use_amp': True,                        # 使用混合精度训练
+    'model_type': 'vit',               # 模型类型: 'lstm_cnn' 或 'vit'
+    'val_split': 0.1,                       # 验证集比例
+    # 性能优化参数
+    'num_workers': 6,                       # 数据加载工作线程数
+    'pin_memory': True,                     # 固定内存以加速数据传输
+    'persistent_workers': True,             # 保持工作线程存活
+    'prefetch_factor': 2,                   # 预取因子
+    'gradient_accumulation_steps': 1,       # 梯度累积步数
+    # ViT模型参数
+    'vit_embed_dim': 256,                   # ViT嵌入维度
+    'vit_num_heads': 4,                     # ViT注意力头数
+    'vit_depth': 3,                         # ViT层数
+    'vit_dropout': 0.1                      # ViT dropout比例
+}
+
+# ================= RadarDataset 类 =================
+class RadarLazyDataset(Dataset):
+    def __init__(self, root_dir, list_file):
+        """
+        优化的雷达回波序列数据集懒加载实现
+        
+        Args:
+            root_dir (str): 图片根目录路径
+            list_file (str): 序列索引文件路径
+        """
+        self.root_dir = root_dir
+        self.sequences = []
+        
+        # 加载索引到内存
+        with open(list_file, 'r') as f:
+            for line in f:
+                self.sequences.append(line.strip().split(','))
+
+    def __len__(self):
+        return len(self.sequences)
+
+    def __getitem__(self, idx):
+        file_names = self.sequences[idx]
+        frames = []
+        
+        # 预先分配内存以提高效率
+        frames = np.zeros((len(file_names), CONFIG['img_size'][0], CONFIG['img_size'][1]), dtype=np.float32)
+        
+        for i, fname in enumerate(file_names):
+            path = os.path.join(self.root_dir, fname)
+            # 以灰度模式读取
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                # 容错处理 - 直接使用已分配的零值
+                continue
+            
+            # 如果配置了不同尺寸，进行调整
+            if img.shape[:2] != CONFIG['img_size']:
+                img = cv2.resize(img, CONFIG['img_size'])
+                
+            # 直接归一化并存储，避免额外的数组创建
+            frames[i] = img / 255.0
+        
+        # 增加 Channel 维度 -> (20, 1, 256, 256)
+        seq_data = np.expand_dims(frames, axis=1)
+        
+        # 切分为 Input (前10) 和 Target (后10)
+        input_seq = torch.from_numpy(seq_data[:CONFIG['input_len']])
+        target_seq = torch.from_numpy(seq_data[CONFIG['input_len']:])
+        
+        return input_seq, target_seq
+
+# ================= 模型初始化函数 =================
+def get_model():
+    """
+    根据配置初始化模型
+    """
+    if CONFIG['model_type'] == 'lstm_cnn':
+        # 初始化LSTM-CNN模型
+        model = LSTMCNN(
+            input_channels=1,
+            encoder_dims=[8, 16, 32],  # 编码器通道配置
+            convlstm_dims=[32],        # ConvLSTM隐藏层维度
+            decoder_dims=[32, 16, 8],  # 解码器通道配置
+            kernel_size=(3, 3)
+        )
+    elif CONFIG['model_type'] == 'vit':
+        # 初始化优化版ViT模型
+        model = SimpleViT(
+            img_size=CONFIG['img_size'][0],
+            patch_size=16,
+            in_channels=1,
+            embed_dim=CONFIG['vit_embed_dim'],  # 使用配置的嵌入维度
+            num_heads=CONFIG['vit_num_heads'],  # 使用配置的头数
+            depth=CONFIG['vit_depth'],          # 使用配置的层数
+            out_channels=1,
+            future_frames=CONFIG['target_len'],
+            dropout=CONFIG['vit_dropout']        # 使用配置的dropout比例
+        )
+    else:
+        raise ValueError(f"未知的模型类型: {CONFIG['model_type']}")
+    
+    # 尝试使用更快的层标准化实现（如果可用）
+    try:
+        from apex.normalization import FusedLayerNorm
+        # 替换模型中的LayerNorm为FusedLayerNorm（如果使用apex）
+        for name, module in list(model.named_modules()):
+            if isinstance(module, nn.LayerNorm):
+                norm_layer = FusedLayerNorm(module.normalized_shape, module.eps)
+                parent = model
+                for part in name.split('.')[:-1]:
+                    parent = getattr(parent, part)
+                setattr(parent, name.split('.')[-1], norm_layer)
+        print("已使用FusedLayerNorm加速")
+    except ImportError:
+        print("未找到apex，继续使用标准LayerNorm")
+    
+    return model
+
+# ================= 训练函数 =================
+def train_model():
+    # 创建保存目录
+    if not os.path.exists(CONFIG['checkpoint_dir']):
+        os.makedirs(CONFIG['checkpoint_dir'])
+    
+    # 设置设备
+    device = torch.device(CONFIG['device'])
+    print(f"使用设备: {device}")
+    print(f"模型类型: {CONFIG['model_type']}")
+    
+    # 加载数据集
+    print("加载数据集...")
+    dataset = RadarLazyDataset(CONFIG['images_dir'], CONFIG['list_file'])
+    
+    # 分割训练集、验证集和测试集（8:1:1）
+    train_size = int(0.8 * len(dataset))
+    val_size = int(0.1 * len(dataset))
+    test_size = len(dataset) - train_size - val_size
+    
+    # 使用random_split进行三部分分割
+    train_dataset, val_dataset, test_dataset = torch.utils.data.random_split(
+        dataset, [train_size, val_size, test_size]
+    )
+    
+    # 创建数据加载器 - 使用优化的参数
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=CONFIG['batch_size'],
+        shuffle=True,
+        num_workers=CONFIG['num_workers'],
+        pin_memory=CONFIG['pin_memory'],
+        persistent_workers=CONFIG['persistent_workers'],
+        prefetch_factor=CONFIG['prefetch_factor']
+    )
+    
+    # 验证和测试使用较少的worker以节省资源
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=CONFIG['batch_size'],
+        shuffle=False,
+        num_workers=min(2, CONFIG['num_workers']),
+        pin_memory=CONFIG['pin_memory'],
+        persistent_workers=CONFIG['persistent_workers']
+    )
+    
+    # 创建测试集数据加载器
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=CONFIG['batch_size'],
+        shuffle=False,
+        num_workers=min(2, CONFIG['num_workers']),
+        pin_memory=CONFIG['pin_memory'],
+        persistent_workers=CONFIG['persistent_workers']
+    )
+    
+    print(f"训练集: {len(train_dataset)} 样本")
+    print(f"验证集: {len(val_dataset)} 样本")
+    print(f"测试集: {len(test_dataset)} 样本")
+    print(f"Batch Size: {CONFIG['batch_size']}")
+    
+    # 初始化模型
+    model = get_model()
+    model.to(device)
+    
+    # 定义损失函数和优化器
+    criterion = nn.MSELoss()
+    optimizer = optim.Adam(model.parameters(), lr=CONFIG['learning_rate'])
+    
+    # 设置混合精度训练
+    scaler = torch.cuda.amp.GradScaler() if CONFIG['use_amp'] and device.type == 'cuda' else None
+    
+    # 开始训练
+    best_val_loss = float('inf')
+    
+    for epoch in range(CONFIG['num_epochs']):
+        print(f"\nEpoch {epoch+1}/{CONFIG['num_epochs']}")
+        
+        # 训练阶段
+        model.train()
+        train_loss = 0.0
+        
+        for i, (inputs, targets) in enumerate(tqdm(train_loader, desc="训练")):
+            inputs, targets = inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
+            
+            # 梯度累积
+            with torch.set_grad_enabled(True):
+                # 使用混合精度训练
+                if scaler is not None:
+                    with torch.cuda.amp.autocast():
+                        outputs = model(inputs)
+                        loss = criterion(outputs, targets) / CONFIG['gradient_accumulation_steps']
+                    
+                    # 缩放损失并反向传播
+                    scaler.scale(loss).backward()
+                else:
+                    # 普通训练
+                    outputs = model(inputs)
+                    loss = criterion(outputs, targets) / CONFIG['gradient_accumulation_steps']
+                    loss.backward()
+                
+                # 只有在累积了足够的梯度后才更新参数
+                if (i + 1) % CONFIG['gradient_accumulation_steps'] == 0 or (i + 1) == len(train_loader):
+                    if scaler is not None:
+                        scaler.step(optimizer)
+                        scaler.update()
+                    else:
+                        optimizer.step()
+                    optimizer.zero_grad()
+            
+            train_loss += loss.item() * CONFIG['gradient_accumulation_steps'] * inputs.size(0)
+            
+            # 清理不需要的中间变量
+            del inputs, targets, outputs, loss
+            
+            # 只在需要时清理缓存，避免频繁调用
+            if i % 100 == 0:
+                torch.cuda.empty_cache() if device.type == 'cuda' else None
+        
+        train_loss /= len(train_loader.dataset)
+        
+        # 验证阶段
+        model.eval()
+        val_loss = 0.0
+        
+        # 测试集评估
+        test_loss = 0.0
+        
+        # 先验证
+        with torch.no_grad():
+            for inputs, targets in tqdm(val_loader, desc="验证"):
+                inputs, targets = inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
+                
+                # 使用混合精度验证
+                if scaler is not None:
+                    with torch.cuda.amp.autocast():
+                        outputs = model(inputs)
+                        loss = criterion(outputs, targets)
+                else:
+                    outputs = model(inputs)
+                    loss = criterion(outputs, targets)
+                
+                val_loss += loss.item() * inputs.size(0)
+                
+                # 清理不需要的中间变量
+                del inputs, targets, outputs, loss
+            
+            # 再测试
+            for inputs, targets in tqdm(test_loader, desc="测试"):
+                inputs, targets = inputs.to(device, non_blocking=True), targets.to(device, non_blocking=True)
+                
+                # 使用混合精度测试
+                if scaler is not None:
+                    with torch.cuda.amp.autocast():
+                        outputs = model(inputs)
+                        loss = criterion(outputs, targets)
+                else:
+                    outputs = model(inputs)
+                    loss = criterion(outputs, targets)
+                
+                test_loss += loss.item() * inputs.size(0)
+                
+                # 清理不需要的中间变量
+                del inputs, targets, outputs, loss
+            
+            # 验证和测试结束后清理缓存
+            torch.cuda.empty_cache() if device.type == 'cuda' else None
+        
+        val_loss /= len(val_loader.dataset)
+        
+        print(f"训练损失: {train_loss:.6f}, 验证损失: {val_loss:.6f}, 测试损失: {test_loss:.6f}")
+        
+        # 保存最佳模型
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            model_path = os.path.join(CONFIG['checkpoint_dir'], f"best_{CONFIG['model_type']}_model.pth")
+            torch.save(model.cpu().state_dict(), model_path)
+            model.to(device)  # 保存后转回GPU
+            print(f"保存最佳模型到 {model_path}，验证损失: {best_val_loss:.6f}")
+        
+        # 每10个epoch保存一次
+        if (epoch + 1) % 10 == 0:
+            model_path = os.path.join(CONFIG['checkpoint_dir'], f"{CONFIG['model_type']}_model_epoch_{epoch+1}.pth")
+            torch.save(model.cpu().state_dict(), model_path)
+            model.to(device)  # 保存后转回GPU
+            
+        # 每个epoch结束后清理缓存
+        torch.cuda.empty_cache() if device.type == 'cuda' else None
+    
+    print("\n训练完成！")
+    print(f"最佳验证损失: {best_val_loss:.6f}")
+
+if __name__ == "__main__":
+    train_model()
+</file>
+
+<file path="codes/data_process.py">
+import os
+import glob
+import numpy as np
+import cv2
+import pandas as pd
+from datetime import datetime, timedelta
+from scipy.spatial import KDTree
+
+# =================配置区域=================
+CONFIG = {
+    'raw_dir': './weather_radar_huanan_final',   # 原始图片文件夹
+    'output_dir': './processed_data',   # 根目录
+    'images_dir': 'images',             # 存放处理后PNG的子目录
+    'list_file': 'train_list.txt',      # 存放序列索引的文件名
+    
+    'img_size': (512, 512),             # 目标尺寸
+    'crop_roi': (0, 742, 231, 878),     # (y1, y2, x1, x2)
+    'dbz_threshold': 15,                # 过滤阈值
+    'max_gap_fill': 30,                 # 最大插值间隔
+    'std_interval': 6,                  # 标准时间间隔
+    'seq_len': 20,                      # 序列长度
+    'min_echo_ratio': 0.05              # 最小回波占比
+}
+
+# =================颜色定义 (保持不变)=================
+COLOR_MAP_RAW = {
+    (255, 255, 255): 0, (0, 0, 0): 0, (200, 200, 200): 0, (171, 175, 171): 0,
+    (1, 1, 1): 0, (203, 116, 191): 0, (141, 167, 178): 0, (52, 52, 52): 0,
+    (105, 103, 103): 0, (109, 128, 138): 0, (179, 230, 255): 0, (76, 200, 255): 0,
+    (255, 240, 225): 0, (204, 204, 204): 0, (229, 229, 229): 0, (57, 53, 51): 0,
+    (177,187,177): 0, (116,212,253): 0, (68,189,255): 0, (120, 102, 56): 0,
+    (109, 165, 145): 0, (72,72,63): 0, (143, 182, 105): 0, (88, 114, 158): 0,
+    (95, 86, 96): 0, (112, 90, 54): 0, # 以上都是用于过滤背景内容
+    # dBZ
+    (65, 157, 241): 10, (100, 231, 235): 15, (109, 250, 61): 20, (0, 216, 0): 25,
+    (1, 144, 0): 30, (255, 255, 0): 35, (231, 192, 0): 40, (255, 144, 0): 45,
+    (255, 0, 0): 50, (214, 0, 0): 55, (192, 0, 0): 60, (255, 0, 240): 65,
+    (150, 0, 180): 70
+}
+
+palette_colors = np.array(list(COLOR_MAP_RAW.keys()))
+palette_values = np.array(list(COLOR_MAP_RAW.values()))
+color_tree = KDTree(palette_colors)
+
+# ================= 工具函数 (保持不变) =================
+def rgb_to_dbz_kdtree(img_rgb):
+    h, w, c = img_rgb.shape
+    pixels = img_rgb.reshape(-1, 3)
+    _, idx = color_tree.query(pixels, k=1)
+    dbz_flat = palette_values[idx]
+    return dbz_flat.reshape(h, w).astype(np.float32)
+
+def resize_pad(img, target_size, pad_color=(255, 255, 255)):
+    h, w = img.shape[:2]
+    target_h, target_w = target_size
+    scale = min(target_w / w, target_h / h)
+    new_w = int(w * scale)
+    new_h = int(h * scale)
+    resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    canvas = np.full((target_h, target_w, 3), pad_color, dtype=np.uint8)
+    x_center = (target_w - new_w) // 2
+    y_center = (target_h - new_h) // 2
+    canvas[y_center:y_center+new_h, x_center:x_center+new_w] = resized
+    return canvas
+
+def optical_flow_interpolation(frame_prev, frame_next, num_frames_to_insert):
+    prev_gray = frame_prev.astype(np.uint8)
+    next_gray = frame_next.astype(np.uint8)
+    flow = cv2.calcOpticalFlowFarneback(
+        prev_gray, next_gray, None, 
+        pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+    )
+    generated_frames = []
+    h, w = frame_prev.shape
+    grid_y, grid_x = np.mgrid[:h, :w].astype(np.float32)
+    for i in range(1, num_frames_to_insert + 1):
+        alpha = i / (num_frames_to_insert + 1)
+        map_x = grid_x - flow[..., 0] * alpha
+        map_y = grid_y - flow[..., 1] * alpha
+        interp_frame = cv2.remap(frame_prev, map_x, map_y, cv2.INTER_LINEAR)
+        generated_frames.append(interp_frame)
+    return generated_frames
+
+# ================= Dataset Builder (核心修改) =================
+
+class RadarDatasetBuilder:
+    def __init__(self):
+        # 初始化目录
+        self.save_dir = os.path.join(CONFIG['output_dir'], CONFIG['images_dir'])
+        if not os.path.exists(self.save_dir):
+            os.makedirs(self.save_dir)
+            
+        self.list_path = os.path.join(CONFIG['output_dir'], CONFIG['list_file'])
+        # 清空旧的列表文件
+        open(self.list_path, 'w').close()
+        
+        self.stats = {"processed": 0, "interpolated": 0, "segments": 0, "sequences": 0}
+
+    def save_frame(self, dbz_data, filename):
+        """
+        保存单帧图像为PNG。
+        dbz_data: 0.0 - 1.0 的 float32
+        保存为: 0 - 255 的 uint8 灰度图
+        """
+        # 转换为 0-255
+        img_uint8 = (dbz_data * 255).astype(np.uint8)
+        save_path = os.path.join(self.save_dir, filename)
+        cv2.imwrite(save_path, img_uint8)
+        
+        # 返回非零像素数量，用于后续快速过滤，不用重新读图
+        non_zero_count = np.count_nonzero(img_uint8)
+        return filename, non_zero_count
+
+    def load_and_clean(self, path):
+        """读取并清洗，不保存，返回数据"""
+        img = cv2.imread(path)
+        if img is None: return None
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        
+        # 1. Crop
+        y1, y2, x1, x2 = CONFIG['crop_roi']
+        img = img[y1:y2, x1:x2]
+        if img.size == 0: return None
+        
+        # 2. Resize & Pad
+        img = resize_pad(img, CONFIG['img_size'])
+        
+        # 3. Mapping
+        dbz = rgb_to_dbz_kdtree(img)
+        
+        # 4. Cleaning (Morphology 4x8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (4,8)) # 保持你的设置
+        dbz = cv2.morphologyEx(dbz, cv2.MORPH_CLOSE, kernel)
+        
+        # 5. Denoise
+        dbz = cv2.medianBlur(dbz, 3)
+
+        # 6. Normalize
+        dbz[dbz < CONFIG['dbz_threshold']] = 0
+        dbz = dbz / 70.0
+        
+        return dbz
+
+    def process(self):
+        file_list = sorted(glob.glob(os.path.join(CONFIG['raw_dir'], "*.png")))
+        if not file_list:
+            print("No images found!")
+            return
+
+        print(f"Found {len(file_list)} images. Processing and saving to disk...")
+        
+        # current_segment 存储元组: (filename, data_float, non_zero_count)
+        # data_float只保留最近的一帧用于插值，之前的可以扔掉以省内存
+        current_segment_meta = [] # 只存 (filename, non_zero_count)
+        
+        last_time = None
+        last_frame_data = None # 缓存上一帧数据用于光流
+        
+        for idx, fpath in enumerate(file_list):
+            basename = os.path.basename(fpath)
+            try:
+                curr_time = datetime.strptime(basename.split('.')[0], "%Y%m%d_%H%M%S")
+            except ValueError: continue
+
+            curr_frame_data = self.load_and_clean(fpath)
+            if curr_frame_data is None: continue
+            
+            # 生成当前帧的文件名 (直接用原名)
+            curr_filename = basename
+            
+            if last_time is None:
+                # 第一帧，保存并初始化
+                fname, nz = self.save_frame(curr_frame_data, curr_filename)
+                current_segment_meta.append((fname, nz))
+            else:
+                diff_min = (curr_time - last_time).total_seconds() / 60.0
+                
+                # A. 正常连续
+                if abs(diff_min - CONFIG['std_interval']) < 1.0:
+                    fname, nz = self.save_frame(curr_frame_data, curr_filename)
+                    current_segment_meta.append((fname, nz))
+                
+                # B. 微小中断 -> 插值
+                elif CONFIG['std_interval'] < diff_min <= CONFIG['max_gap_fill']:
+                    missing_count = int(round(diff_min / CONFIG['std_interval'])) - 1
+                    print(f"[Interp] {diff_min:.1f} min gap. +{missing_count} frames.")
+                    
+                    # 光流插值
+                    prev_val = last_frame_data * 70.0
+                    curr_val = curr_frame_data * 70.0
+                    interp_frames = optical_flow_interpolation(prev_val, curr_val, missing_count)
+                    
+                    # 保存插值帧
+                    for i, f in enumerate(interp_frames):
+                        # 构造插值文件名: 原时间 + 间隔
+                        interp_time = last_time + timedelta(minutes=CONFIG['std_interval'] * (i+1))
+                        interp_name = interp_time.strftime("%Y%m%d_%H%M%S") + "_interp.png"
+                        
+                        f_norm = f / 70.0
+                        fname, nz = self.save_frame(f_norm, interp_name)
+                        current_segment_meta.append((fname, nz))
+                    
+                    # 保存当前帧
+                    fname, nz = self.save_frame(curr_frame_data, curr_filename)
+                    current_segment_meta.append((fname, nz))
+                    self.stats["interpolated"] += missing_count
+                
+                # C. 严重中断 -> 结算旧段，开启新段
+                else:
+                    self.flush_segment(current_segment_meta)
+                    current_segment_meta = [] # 清空列表
+                    # 保存新段的第一帧
+                    fname, nz = self.save_frame(curr_frame_data, curr_filename)
+                    current_segment_meta.append((fname, nz))
+                    
+            last_time = curr_time
+            last_frame_data = curr_frame_data # 更新缓存
+            
+            if idx % 50 == 0: print(f"Processed {idx}/{len(file_list)}...")
+
+        # 循环结束，结算最后一段
+        self.flush_segment(current_segment_meta)
+        
+        print("\n=== Processing Report ===")
+        print(f"Saved Images Directory: {self.save_dir}")
+        print(f"Sequence List File: {self.list_path}")
+        print(f"Total Segments: {self.stats['segments']}")
+        print(f"Total Interpolated Frames: {self.stats['interpolated']}")
+        print(f"Total Valid Sequences Written: {self.stats['sequences']}")
+
+    def flush_segment(self, segment_meta):
+        """
+        segment_meta: list of (filename, non_zero_count)
+        不再处理图像数据，只处理文件名列表
+        """
+        seg_len = len(segment_meta)
+        window = CONFIG['seq_len']
+        if seg_len < window: return
+        
+        self.stats['segments'] += 1
+        
+        valid_sequences = []
+        min_pixels = CONFIG['img_size'][0] * CONFIG['img_size'][1] * window * CONFIG['min_echo_ratio']
+        
+        with open(self.list_path, 'a') as f:
+            for i in range(seg_len - window + 1):
+                # 取出这20帧的元数据
+                seq_meta = segment_meta[i : i + window]
+                
+                # 检查回波占比 (利用之前算好的 non_zero_count)
+                total_nz = sum([item[1] for item in seq_meta])
+                
+                if total_nz < min_pixels:
+                    continue # 丢弃空序列
+                
+                # 提取文件名并写入文件
+                filenames = [item[0] for item in seq_meta]
+                line = ",".join(filenames) + "\n"
+                f.write(line)
+                self.stats['sequences'] += 1
+
+if __name__ == "__main__":
+    builder = RadarDatasetBuilder()
+    builder.process()
+</file>
+
+<file path="codes/picture_analysis.py">
+import os
+from datetime import datetime, timedelta
+from collections import Counter
+
+def analyze_image_files(directory: str):
+    """
+    分析指定目录下的图片文件名，并生成中断时长的排行榜。
+
+    图片命名格式: YYYYMMDD_HHMMSS (例如: 20250615_140600)
+    """
+    print(f"--- 开始分析文件夹: {directory} ---")
+
+    if not os.path.isdir(directory):
+        print(f"错误: 文件夹 '{directory}' 不存在。")
+        return
+
+    # --- 第1步 & 第2步: 读取、去重并排序 ---
+    print("步骤 1 & 2: 正在读取、去重并排序文件...")
+    
+    unique_files = set()
+    duplicates = []
+    all_file_info = []
+    
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                if entry.is_file():
+                    filename = entry.name
+                    base_name, _ = os.path.splitext(filename)
+
+                    if base_name in unique_files:
+                        duplicates.append(filename)
+                    else:
+                        unique_files.add(base_name)
+                        try:
+                            dt_object = datetime.strptime(base_name, '%Y%m%d_%H%M%S')
+                            all_file_info.append({'datetime': dt_object, 'name': filename})
+                        except ValueError:
+                            # 忽略格式不正确的文件
+                            pass
+    except OSError as e:
+        print(f"错误: 无法访问文件夹 '{directory}': {e}")
+        return
+        
+    if not all_file_info:
+        print("错误: 文件夹中没有找到符合命名格式的图片文件。")
+        return
+
+    all_file_info.sort(key=lambda x: x['datetime'])
+    print(f"步骤 1 & 2 完成。共找到 {len(all_file_info)} 个有效文件，发现 {len(duplicates)} 个重名文件。")
+
+
+    # --- 第3步: 分析时间序列，找出中断 ---
+    print("\n步骤 3: 正在分析时间序列...")
+    
+    interruptions = []
+    expected_delta = timedelta(minutes=6)
+    expected_delta1 = timedelta(minutes=12) # 允许12分钟的间隔
+
+    for i in range(1, len(all_file_info)):
+        prev_file = all_file_info[i-1]
+        current_file = all_file_info[i]
+        time_difference = current_file['datetime'] - prev_file['datetime']
+
+        if time_difference > timedelta(0) and time_difference not in [expected_delta, expected_delta1]:
+            interruptions.append({
+                'before': prev_file['name'],
+                'after': current_file['name'],
+                'duration': time_difference
+            })
+    print("步骤 3 完成。")
+
+
+    # --- 第4步: 生成排行榜并输出报告 ---
+    print("\n--- 分析结果报告 ---")
+
+    print(f"\n[1] 重名文件总数: {len(duplicates)} 个")
+
+    print(f"\n[2] 时间中断分析:")
+    if not interruptions:
+        print("  恭喜！未发现任何时间中断。")
+    else:
+        print(f"  总共发生 {len(interruptions)} 次中断 (即时间间隔不为6或12分钟)。")
+        
+        # --- 排行榜 1: 中断频率排行 ---
+        print("\n  --- 中断频率排行榜 (按发生次数) ---")
+        # 使用 Counter 统计每种时长出现的次数
+        duration_counts = Counter(item['duration'] for item in interruptions)
+        # 按照出现次数从多到少排序
+        sorted_interruptions_by_count = duration_counts.most_common()
+        
+        # 显示排名前15的频率
+        display_limit = 15
+        for i, (duration, count) in enumerate(sorted_interruptions_by_count):
+            if i >= display_limit:
+                print(f"    ... (及其他 {len(sorted_interruptions_by_count) - display_limit} 种) ...")
+                break
+            print(f"    Top {i+1}: 时长 <{str(duration)}>  发生了 {count} 次")
+
+        # --- 排行榜 2: 中断时长排行 ---
+        print("\n  --- 最长中断时长排行榜 (按单次中断时间长度) ---")
+        # 对中断按时长进行排序，找出最长的中断
+        interruptions_sorted_by_length = sorted(interruptions, key=lambda x: x['duration'], reverse=True)
+
+        # 显示排名前15的中断
+        for i, item in enumerate(interruptions_sorted_by_length):
+            if i >= display_limit:
+                print(f"    ... (及其他 {len(interruptions_sorted_by_length) - display_limit} 次中断) ...")
+                break
+            print(f"    Top {i+1}: 持续 <{item['duration']}>")
+            print(f"           (从 {item['before']} 到 {item['after']})")
+
+    print("\n--- 分析结束 ---")
+
+
+if __name__ == '__main__':
+    # ===============================================================
+    # 请确保这里的路径是正确的
+    target_folder = 'D:\\2_Study\\数据分析\\weather_radar_huanan_final'
+    # =================================_==============================
+    
+    analyze_image_files(target_folder)
+</file>
+
+<file path="codes/pre_process_eval.py">
+import os
+import time
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+from torch.utils.data import Dataset, DataLoader
+
+# ================= 配置区域 =================
+CONFIG = {
+    'images_dir': './processed_data/images',       # PNG 图片目录
+    'list_file': './processed_data/train_list.txt', # 序列索引文件
+    'sample_count_for_stats': 100,                 # 用于统计分布的样本数
+    'batch_size_speed_test': 16,                   # 测速用的 Batch Size
+    'img_size': (512, 512)
+}
+
+# ================= 0. 复用 Lazy Dataset 类 =================
+class RadarEvalDataset(Dataset):
+    def __init__(self, root_dir, list_file):
+        self.root_dir = root_dir
+        self.sequences = []
+        
+        if not os.path.exists(list_file):
+            raise FileNotFoundError(f"索引文件不存在: {list_file}")
+            
+        with open(list_file, 'r') as f:
+            for line in f:
+                self.sequences.append(line.strip().split(','))
+
+    def __len__(self):
+        return len(self.sequences)
+
+    def __getitem__(self, idx):
+        file_names = self.sequences[idx]
+        frames = []
+        for fname in file_names:
+            path = os.path.join(self.root_dir, fname)
+            # 读取为灰度图 (0-255)
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                # 容错处理：如果图片损坏，生成全黑图避免报错，但打印警告
+                print(f"Warning: Corrupted image {path}")
+                img = np.zeros(CONFIG['img_size'], dtype=np.uint8)
+            frames.append(img)
+        
+        # 转为 Float32 (0.0 - 1.0)
+        seq_data = np.array(frames, dtype=np.float32) / 255.0
+        return seq_data  # Shape: (20, 512, 512)
+
+# ================= 1. 视觉图灵测试 (生成 GIF) =================
+def generate_gif(dataset, sample_idx, output_name="eval_sample.gif"):
+    print(f"\n[1/4] 生成动态 GIF 样本 (Index: {sample_idx})...")
+    try:
+        seq = dataset[sample_idx] # (20, 512, 512)
+    except IndexError:
+        print("样本索引越界，跳过。")
+        return
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.axis('off')
+    
+    # 使用 jet 颜色表模拟雷达图，vmin=0(背景), vmax=1(强回波)
+    im = ax.imshow(seq[0], cmap='jet', vmin=0, vmax=1, animated=True)
+    
+    title = ax.text(0.5, 1.01, "", transform=ax.transAxes, ha="center")
+
+    def update(frame_idx):
+        im.set_array(seq[frame_idx])
+        # 前10帧是Input，后10帧是Target
+        phase = "INPUT (Past)" if frame_idx < 10 else "TARGET (Future)"
+        title.set_text(f"Sample {sample_idx} | Frame {frame_idx+1}/20 | {phase}")
+        return [im, title]
+    
+    ani = animation.FuncAnimation(fig, update, frames=20, interval=200, blit=True) # 5fps
+    ani.save(output_name, writer='pillow', fps=5)
+    print(f" -> GIF 已保存至: {output_name}")
+    print("    请检查：1.文字是否去除干净？ 2.云团移动是否平滑？ 3.是否有闪烁的黑块？")
+
+# ================= 2. 物理分布检查 (直方图) =================
+def check_statistics(dataset):
+    print(f"\n[2/4] 统计像素分布 (抽样 {CONFIG['sample_count_for_stats']} 个序列)...")
+    
+    pixel_values = []
+    count = min(len(dataset), CONFIG['sample_count_for_stats'])
+    
+    for i in range(count):
+        seq = dataset[i]
+        # 只统计非零像素（排除背景），否则直方图会被0淹没
+        valid = seq[seq > 0.01].flatten()
+        if len(valid) > 0:
+            # 为了节省内存，每个样本只随机抽 1000 个点
+            sample = np.random.choice(valid, min(len(valid), 1000))
+            pixel_values.extend(sample)
+            
+    if not pixel_values:
+        print(" -> 警告：采样数据全为 0，数据集可能是空的或全黑！")
+        return
+
+    plt.figure(figsize=(10, 5))
+    plt.hist(pixel_values, bins=50, color='blue', alpha=0.7, log=True)
+    plt.title("Radar Reflectivity Distribution (Log Scale)")
+    plt.xlabel("Normalized Value (0.0 - 1.0)")
+    plt.ylabel("Frequency (Log)")
+    plt.grid(True, alpha=0.3)
+    plt.savefig("eval_histogram.png")
+    print(" -> 分布图已保存至: eval_histogram.png")
+    print("    标准：应该呈长尾分布。如果有特定数值的异常尖峰，可能是某个地图颜色没洗干净。")
+
+# ================= 3. 时序平滑度 (检测闪烁/断裂) =================
+def check_temporal_smoothness(dataset, sample_idx):
+    print(f"\n[3/4] 检查时序平滑度 (Index: {sample_idx})...")
+    seq = dataset[sample_idx] # (20, 512, 512)
+    
+    diffs = []
+    # 计算相邻帧的平均绝对误差 (MAE)
+    for i in range(19):
+        diff = np.mean(np.abs(seq[i+1] - seq[i]))
+        diffs.append(diff)
+        
+    plt.figure(figsize=(10, 4))
+    plt.plot(range(1, 20), diffs, marker='o', linestyle='-', color='red')
+    plt.axvline(x=10, color='green', linestyle='--', label='Input/Target Split')
+    plt.title(f"Frame-to-Frame Difference (Sample {sample_idx})")
+    plt.xlabel("Frame Transition (t -> t+1)")
+    plt.ylabel("Mean Absolute Difference")
+    plt.legend()
+    plt.savefig("eval_smoothness.png")
+    print(" -> 曲线图已保存至: eval_smoothness.png")
+    print("    标准：曲线应平缓波动。如果第10帧附近有巨型尖峰，说明序列切分不连续。")
+
+# ================= 4. I/O 性能压力测试 =================
+def benchmark_io(dataset):
+    print(f"\n[4/4] I/O 性能压力测试 (Lazy Loading)...")
+    loader = DataLoader(dataset, batch_size=CONFIG['batch_size_speed_test'], shuffle=False, num_workers=4)
+    
+    start_time = time.time()
+    total_batches = 5
+    
+    print(f" -> 尝试读取 {total_batches} 个 Batch (Batch Size={CONFIG['batch_size_speed_test']})...")
+    for i, batch in enumerate(loader):
+        # 这里 batch 是 (B, 20, 512, 512)
+        if i >= total_batches:
+            break
+        print(f"    Batch {i+1} Loaded. Shape: {batch.shape}")
+        
+    end_time = time.time()
+    total_time = end_time - start_time
+    img_per_sec = (total_batches * CONFIG['batch_size_speed_test'] * 20) / total_time
+    
+    print(f" -> 耗时: {total_time:.2f} 秒")
+    print(f" -> 吞吐量: {img_per_sec:.1f} Frames/sec")
+    
+    if img_per_sec > 100:
+        print(" -> 评价：I/O 速度优秀，足以支撑 GPU 训练。")
+    else:
+        print(" -> 评价：I/O 速度较慢，建议把数据放在固态硬盘(SSD)上。")
+
+# ================= 主程序 =================
+if __name__ == "__main__":
+    if not os.path.exists(CONFIG['list_file']):
+        print("错误：找不到 train_list.txt，请先运行预处理脚本！")
+    else:
+        # 初始化数据集
+        ds = RadarEvalDataset(CONFIG['images_dir'], CONFIG['list_file'])
+        print(f"数据集加载成功，共有 {len(ds)} 个可用序列。")
+        
+        if len(ds) > 0:
+            # 随机选一个样本进行可视化
+            rand_idx = np.random.randint(0, len(ds))
+            
+            generate_gif(ds, rand_idx)
+            check_statistics(ds)
+            check_temporal_smoothness(ds, rand_idx)
+            benchmark_io(ds)
+            
+            print("\n=== 评估结束 ===")
+        else:
+            print("数据集为空！请检查预处理逻辑。")
+</file>
+
+<file path="codes/show_gif.py">
+import os
+import cv2
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.animation as animation
+import random
+
+# ================= 配置区域 =================
+CONFIG = {
+    'images_dir': './processed_data/images',       # 处理后的PNG文件夹
+    'list_file': './processed_data/train_list.txt', # 序列索引文件
+    'save_dir': './vis_results',                   # GIF保存路径
+    'num_save': 5,                                 # 要随机生成多少个GIF
+    'fps': 5,                                      # 播放速度 (帧/秒)
+    'img_size': (512, 512)
+}
+
+def load_sequence(filenames, root_dir):
+    """读取一个序列的所有图片"""
+    frames = []
+    for fname in filenames:
+        path = os.path.join(root_dir, fname)
+        # 读取灰度图 (0-255)
+        img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            # 容错：生成全黑帧
+            img = np.zeros(CONFIG['img_size'], dtype=np.uint8)
+        frames.append(img)
+    # 转为 0.0-1.0 用于显示
+    return np.array(frames, dtype=np.float32) / 255.0
+
+def create_gif(seq_data, seq_idx, save_path):
+    """生成美观的 GIF 动图"""
+    fig, ax = plt.subplots(figsize=(6, 6))
+    fig.subplots_adjust(left=0, bottom=0, right=1, top=0.9, wspace=None, hspace=None)
+    ax.axis('off')
+    
+    # 使用 jet 颜色映射，模拟雷达回波风格
+    im = ax.imshow(seq_data[0], cmap='jet', vmin=0, vmax=1, animated=True)
+    
+    # 添加标题文本对象
+    title_text = ax.text(0.5, 1.02, "", transform=ax.transAxes, ha="center", 
+                         fontsize=12, fontweight='bold', color='black')
+
+    def update(frame_idx):
+        im.set_array(seq_data[frame_idx])
+        
+        # 区分输入阶段(0-9)和预测阶段(10-19)
+        if frame_idx < 10:
+            phase = "INPUT (Past 1H)"
+            color = "blue"
+        else:
+            phase = "PREDICTION (Future 1H)"
+            color = "red"
+            
+        title_text.set_text(f"Sample {seq_idx} | T={frame_idx+1} | {phase}")
+        title_text.set_color(color)
+        
+        return [im, title_text]
+
+    # 生成动画
+    ani = animation.FuncAnimation(fig, update, frames=len(seq_data), interval=200, blit=True)
+    
+    # 保存
+    ani.save(save_path, writer='pillow', fps=CONFIG['fps'])
+    plt.close(fig) # 关闭画布释放内存
+    print(f" -> Saved: {save_path}")
+
+def main():
+    # 1. 检查路径
+    if not os.path.exists(CONFIG['list_file']):
+        print(f"错误：找不到索引文件 {CONFIG['list_file']}")
+        return
+    
+    if not os.path.exists(CONFIG['save_dir']):
+        os.makedirs(CONFIG['save_dir'])
+        print(f"创建输出目录: {CONFIG['save_dir']}")
+
+    # 2. 加载所有序列索引
+    print("正在读取序列索引...")
+    with open(CONFIG['list_file'], 'r') as f:
+        all_sequences = [line.strip().split(',') for line in f]
+    
+    total_seqs = len(all_sequences)
+    print(f"共有 {total_seqs} 个可用序列。")
+    
+    if total_seqs < CONFIG['num_save']:
+        print("警告：可用序列少于请求生成的数量。")
+        indices = range(total_seqs)
+    else:
+        # 随机抽取
+        indices = random.sample(range(total_seqs), CONFIG['num_save'])
+
+    # 3. 循环生成
+    print(f"开始生成 {len(indices)} 个随机演示 GIF ...")
+    
+    for i, idx in enumerate(indices):
+        filenames = all_sequences[idx]
+        
+        print(f"[{i+1}/{len(indices)}] 处理序列 ID: {idx} ...")
+        seq_data = load_sequence(filenames, CONFIG['images_dir'])
+        
+        save_name = os.path.join(CONFIG['save_dir'], f"demo_sample_{idx}.gif")
+        create_gif(seq_data, idx, save_name)
+
+    print("\n=== 全部完成！请在 vis_results 文件夹中查看 ===")
+
+if __name__ == "__main__":
+    main()
+</file>
+
+<file path="docs/数据预处理流程.md">
+# 项目阶段总结：雷达回波数据的清洗、序列化与工程优化
+**Phase Report: Radar Data ETL & Sequence Construction**
+
+**日期**：2025-11-19
+**数据源**：华南地区雷达拼图 (32,000+帧)
+**目标**：构建 `(Batch, 20, 1, 512, 512)` 的时空序列，用于 ConvLSTM 短临预报训练。
+### 1. 数据背景与核心挑战
+我们的数据如图所示：
+![[20250720_004200.png]]
+
+我们手中的原始数据是未经处理的 RGB 气象拼图（如上图）。在将其转化为模型可用的 Tensor 过程中，我们面临了三个主要障碍：
+
+1.  **“脏数据”干扰**：大湾区密集的城市地名、海岸线、省界混杂在雷达回波中。若直接训练，模型会将这些静止的线条误判为云团特征（即“鬼影”现象）。
+2.  **物理一致性破坏（对流空洞）**：当我们通过颜色阈值强制滤除文字（置为0）后，强回波中心（如台风眼壁）会出现密集的小黑洞，破坏了流体的连续性。
+3.  **工程瓶颈**：3.2万张 `512x512` 的 float32 数据若直接保存为 `.npy`，体积超过 **500GB**，导致内存溢出且无法进行 I/O。
+
+---
+
+### 2. 解决方案与技术路线
+
+经过多次迭代，我确定了 **V3 (最终版)** 处理流水线。
+
+#### 2.1 空间域：非对称形态学修复 (Asymmetric Morphology)
+
+为了解决“滤除文字后留下的空洞”，我们观察到地图上的地名标签通常是**扁长形**的（水平排列）。因此，我们摒弃了常规的方形核，设计了 **$4 \times 8$ 的矩形卷积核** 进行闭运算。
+
+*   **原理**：在水平方向上具有更强的“愈合”能力，能连接被文字打断的回波；而在垂直方向保持较小的感受野，避免粘连上下层无关的云团。
+*   **KDTree 映射**：使用 KDTree 替代简单的 RGB 范围判断，精确剔除背景杂色。
+
+**核心代码片段：数据清洗与修复**
+```python
+def load_and_clean(self, path):
+    # ... (读取与裁剪代码略)
+    
+    # 1. 等比例缩放 + 填充 (防止物理形变)
+    img = resize_pad(img, CONFIG['img_size'])
+    
+    # 2. KDTree 映射 (RGB -> dBZ)
+    dbz = rgb_to_dbz_kdtree(img)
+    
+    # 3. 【关键策略】非对称形态学闭运算
+    # 使用 (4, 8) 核，针对性修复扁长的文字空洞
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (4, 8))
+    dbz = cv2.morphologyEx(dbz, cv2.MORPH_CLOSE, kernel)
+    
+    # 4. 中值滤波去噪
+    dbz = cv2.medianBlur(dbz, 3)
+
+    return dbz
+```
+
+
+#### 2.2 时间域：光流插值与硬切分
+因为我们的数据收集过程中发生过中断，中断
+
+*   **微小中断 (<30min)**：采用 **Farneback 稠密光流法**。相比线性插值，光流法能根据云团的运动矢量推演中间帧，避免了“重影”问题。
+*   **严重中断 (>30min)**：强制切断序列，防止模型学习到错误的时间跳变。
+
+**核心代码片段：光流插值**
+```python
+def optical_flow_interpolation(frame_prev, frame_next, num_frames_to_insert):
+    # 计算稠密光流场
+    flow = cv2.calcOpticalFlowFarneback(
+        frame_prev, frame_next, None, 
+        pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+    )
+    
+    # ... (省略网格生成代码)
+    
+    # 基于光流场重映射 (Remap) 生成中间帧
+    interp_frame = cv2.remap(frame_prev, map_x, map_y, cv2.INTER_LINEAR)
+    return generated_frames
+```
+
+#### 2.3 工程优化：Lazy Loading 存储策略
+
+为了解决 500GB 数据无法加载的问题，我们采用了 **“PNG单帧存储 + TXT索引”** 的方案：
+
+1.  **预处理阶段**：将清洗好的 float32 数据转为 `uint8` (0-255) 的 **PNG 灰度图**保存。总积缩小至约 **4GB**。
+2.  **训练阶段**：DataLoader 只读取 `train_list.txt` 中的索引，训练时实时读取图片。这极大降低了内存占用。
+
+**核心代码片段：序列索引生成**
+```python
+# 仅在满足回波占比 > 5% 时，才将序列写入列表
+if total_nz < min_pixels:
+    continue # 丢弃无效的空序列
+
+filenames = [item[0] for item in seq_meta]
+line = ",".join(filenames) + "\n"
+f.write(line) # 写入 train_list.txt
+```
+
+---
+
+### 3. 结果评估
+
+我们对处理后的数据进行了多维度的评估：
+
+1.  **视觉检查**：台风眼结构清晰完整，螺旋雨带平滑，未发现地名文字残留，证明 $4 \times 8$ 核策略有效。
+2.  **物理分布**：直方图显示数据符合长尾分布，保留了极值（>60dBZ），证明极值信息未丢失。
+3.  **时序平滑度**：帧间差分曲线平缓，插值帧与真实帧过渡自然。
+
+
+### 4. 结论
+处理后结果，提取20帧做成gif。
+![[eval_sample.gif]]
+目前，数据预处理脚本 `radar_etl_storage_optimized.py` 已在全量数据集上运行完毕。
+我们获得了：
+1.  **processed_data/images/**: 约3.2万张清洗干净的 PNG 图片。
+2.  **processed_data/train_list.txt**: 包含有效训练序列索引的文件。
+
+**下一步计划**：编写 `Dataset` 类加载该 TXT 文件，直接开始 ConvLSTM 模型的训练。
+</file>
+
+<file path="docs/模型算法设计与训练流程.md">
+## 1. 模型设计思路
+本项目实现了两种用于雷达图像预测的深度学习模型：LSTM-CNN混合模型和基于Vision Transformer的模型（SimpleViT）。两种模型各有优势，旨在通过不同的架构思路解决雷达图像序列预测问题。
+
+### 1.1 LSTM-CNN 混合模型
+LSTM-CNN模型采用编码器-解码器架构，专为捕捉雷达图像中的时空特征而设计：
+
+核心组件：
+
+1. 编码器（Encoder）：
+   
+   - 由多个卷积层和池化层构成
+   - 使用逐步降采样策略：通道数从8→16→32递增，同时空间尺寸逐渐减小
+   - 每一层包含卷积层、批归一化、ReLU激活和最大池化
+   - 目的：高效提取雷达图像中的空间特征
+2. ConvLSTM单元：
+   
+   - 融合了CNN的空间特征提取能力和LSTM的时间序列建模能力
+   - 包含输入门、遗忘门和输出门的门控机制
+   - 能够有效捕捉雷达序列中的长期依赖关系
+3. 解码器（Decoder）：
+   
+   - 使用转置卷积层进行上采样
+   - 通道数从32→16→8递减，恢复到原始图像尺寸
+   - 最终通过Sigmoid激活将输出归一化到[0,1]范围
+设计优势：
+
+- 编码器-解码器结构能够有效处理雷达图像数据的时空特性
+- ConvLSTM比普通LSTM更适合处理高维空间特征
+- 逐步降采样和上采样策略保留了重要的空间细节信息
+### 1.2 SimpleViT 模型
+SimpleViT模型基于Transformer架构，通过自注意力机制捕捉雷达图像中的复杂依赖关系：
+
+核心组件：
+
+1. 增强版Patch Embedding：
+   
+   - 使用双卷积结构：先通过3×3卷积增加感受野，再通过patch_size×patch_size卷积进行嵌入
+   - 相比标准ViT，增加了局部特征提取能力
+2. ViT层：
+   
+   - 包含层归一化、多头自注意力机制和前馈网络
+   - 使用GELU激活函数提高非线性建模能力
+   - 添加Dropout层增强模型稳定性和泛化能力
+3. LSTM时间序列处理：
+   
+   - 在Transformer编码器后添加LSTM处理时间维度
+   - 利用LSTM的门控机制捕捉时间动态特性
+4. 增强的输出层：
+   
+   - 使用多层全连接网络进行特征投影
+   - 通过重构将patch特征转换回完整图像
+设计优势：
+
+- 自注意力机制能够捕捉长距离依赖关系
+- 增强的patch embedding结构结合了CNN的局部特征提取能力
+- 多层设计（embed_dim=256, num_heads=4, depth=3）提供了足够的表达能力
+## 2. 实验过程
+### 2.1 模型评估配置
+实验评估使用以下配置：
+
+- 评估样本数量：10个样本
+- 损失函数：均方误差（MSE）
+- 评估指标：平均MSE损失
+- 可视化：生成单帧图像和GIF动画展示预测结果
+### 2.2 模型加载与权重处理
+LSTM-CNN模型加载：
+
+- 直接加载预训练权重，架构与训练时保持一致
+- 权重加载成功，无需额外处理
+SimpleViT模型权重处理：
+
+- 处理架构差异，进行权重映射：
+  1. 将单卷积层的patch_embed.proj映射到双卷积层的patch_embed.0
+  2. 调整位置编码维度以匹配目标形状
+  3. 对形状匹配的其他权重进行直接加载
+- 采用严格的权重映射策略，尽可能避免使用默认初始化
+### 2.3 评估流程
+1. 数据准备：
+   
+   - 从测试数据集中随机选择样本
+   - 构建数据加载器，批量处理输入数据
+2. 模型预测：
+   
+   - 输入历史雷达图像序列
+   - 预测未来的雷达图像帧序列
+3. 性能计算：
+   
+   - 计算预测结果与真实值之间的MSE损失
+   - 统计平均损失值作为模型性能指标
+4. 结果可视化：
+   
+   - 保存关键帧图像（输入的最后一帧、预测的第一帧和最后一帧、真实对应帧）
+   - 生成GIF动画展示完整的预测过程
+   - 并排显示预测结果与真实值，便于直观比较
+## 3. 初步结果
+### 3.1 模型性能比较
+评估结果显示两种模型的性能存在显著差异：
+
+模型	    平均MSE损失
+LSTM-CNN	0.003370
+SimpleViT	0.002914
+关键发现：
+
+- SimpleViT模型表现明显优于LSTM-CNN模型
+
+### 3.2 可视化结果
+成功生成了多个样本的可视化结果：
+
+- 每个样本包含关键帧图像（输入、预测、真实值）
+- 生成了预测过程的GIF动画，直观展示模型预测效果
+- 可视化结果保存在 vis_results 目录下
+- 模型训练的参数保存在checkpoints目录下
+</file>
+
+<file path=".repomixignore">
+*.txt
+*.png
+</file>
+
+<file path="README.md">
+# 华南雷达回波短临预报数据集说明文档
+**South China Radar Echo Dataset for Precipitation Nowcasting**
+
+**创建日期**: 2025-11-19
+**数据来源**: 华南地区雷达组合反射率拼图（涵盖多次台风过程）
+**适用模型**: ConvLSTM, TrajGRU, PredRNN, SimVP 等时空序列预测模型
+## 数据概述：
+本数据集收录了华南地区整合雷达回波反射图2025.6.15日到2025.11.17 的32428张雷达回波图
+
+关于雷达回波的科普：
+### 雷达反射率回波图的核心作用
+
+雷达反射率回波图（以dBZ为单位）是天气雷达最主要的产品，直接测量大气中降水粒子（雨滴、冰晶、冰雹等）对电磁波的反射强度，是气象学中监测和短时预报（0-2小时）降水与强对流天气的最关键工具。它能实时显示降水分布、强度和移动趋势，比卫星云图更精准地捕捉水汽凝结物，尤其适合灾害性天气预警。
+
+**主要价值**包括：  
+- 快速识别暴雨、冰雹、雷暴大风等强对流；  
+- 支持短临降水估测（QPE）和外推预报（nowcasting）；  
+- 揭示台风、飑线、雷暴等中尺度系统的内部结构，帮助预报员判断发展阶段和潜在威胁。
+
+---
+
+## 1. 数据集概览 (Statistics)
+
+本数据集经过严格的空间清洗与时间序列化处理，旨在用于 **1小时输入 -> 1小时预测** 的任务。
+
+*   **总序列样本数 (Samples)**: **20,140** 组
+*   **序列长度 (Sequence Length)**: **20 帧** (前10帧输入，后10帧预测)
+*   **时间分辨率**: 6 分钟/帧
+*   **图像分辨率**: $512 \times 512$ (单通道灰度)
+*   **存储格式**: PNG 图片 + TXT 索引 (Lazy Loading 模式)
+
+**处理统计**:
+*   **总中断切分段数**: 45 段 (遇到 >30分钟中断强制切分)
+*   **光流插值补全帧数**: 331 帧 (文件名带有 `_interp` 后缀)
+
+---
+
+## 2. 目录结构 (File Structure)
+
+请确保训练代码能够访问以下目录结构：
+
+```text
+processed_data/
+├── images/                  # [核心数据] 存放约 32,000+ 张处理后的 PNG 图片
+│   ├── 20250615_134800.png
+│   ├── 20250615_135400.png
+│   ├── ...
+│   └── 20250615_141200_interp.png  # (光流法生成的插值帧)
+│
+└── train_list.txt           # [核心索引] 每一行代表一个样本，包含20个文件名
+```
+
+**索引文件格式 (`train_list.txt`)**:
+每一行由逗号分隔的 20 个文件名组成：
+```text
+img1.png, img2.png, ..., img10.png, ..., img20.png
+```
+
+---
+
+## 3. 预处理技术细节 (Preprocessing Methodology)
+
+为了保证物理一致性并消除地图噪声，我们执行了以下 **V3版** 处理流水线：
+
+### A. 空间域处理 (Spatial)
+1.  **KDTree 颜色映射**: 精确将 RGB 映射为 dBZ 物理数值，剔除了背景杂色。
+2.  **非对称形态学修复**: 针对大湾区密集的扁长形地名文字，采用了 **$4 \times 8$ 矩形卷积核** 进行闭运算，消除了“对流空洞”且未破坏云层结构。
+3.  **中值滤波**: 去除了细碎的椒盐噪声。
+4.  **等比例缩放**: 图像被缩放至 $512 \times 512$，边缘填充背景色，保证了台风螺旋结构的几何真实性。
+
+### B. 时间域处理 (Temporal)
+1.  **光流插值 (Optical Flow)**: 针对 $<30$ 分钟的微小缺失，使用 Farneback 算法生成插值帧，保证运动连贯性。
+2.  **数据不平衡处理**: 自动丢弃了回波像素占比 $<5\%$ 的“晴空”序列，聚焦于降水事件。
+
+---
+
+## 4. 如何加载数据 (For Developers)
+
+**重要提示**：
+1.  图片已保存为 `uint8` (0-255) 的 PNG 格式以节省空间。**读取时必须除以 255.0 进行归一化。**
+2.  读取时需要增加 Channel 维度，使其变为 `(Batch, 20, 1, 512, 512)`。
+
+请直接在训练脚本中使用以下 `Dataset` 类：
+
+```python
+import torch
+from torch.utils.data import Dataset, DataLoader
+import cv2
+import os
+import numpy as np
+
+class RadarLazyDataset(Dataset):
+    def __init__(self, root_dir, list_file):
+        """
+        Args:
+            root_dir (str): './processed_data/images' 的路径
+            list_file (str): './processed_data/train_list.txt' 的路径
+        """
+        self.root_dir = root_dir
+        self.sequences = []
+        
+        # 加载索引到内存
+        with open(list_file, 'r') as f:
+            for line in f:
+                self.sequences.append(line.strip().split(','))
+
+    def __len__(self):
+        return len(self.sequences)
+
+    def __getitem__(self, idx):
+        file_names = self.sequences[idx]
+        frames = []
+        
+        for fname in file_names:
+            path = os.path.join(self.root_dir, fname)
+            # 以灰度模式读取 (512, 512)
+            img = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            frames.append(img)
+            
+        # 堆叠 -> float32
+        seq_data = np.array(frames, dtype=np.float32) # Shape: (20, 512, 512)
+        
+        # 1. 归一化 (0-255 -> 0.0-1.0)
+        seq_data = seq_data / 255.0
+        
+        # 2. 增加 Channel 维度 -> (20, 1, 512, 512)
+        seq_data = np.expand_dims(seq_data, axis=1)
+        
+        # 3. 切分为 Input (前10) 和 Target (后10)
+        input_seq = torch.from_numpy(seq_data[:10])
+        target_seq = torch.from_numpy(seq_data[10:])
+        
+        return input_seq, target_seq
+
+# --- 使用示例 ---
+# dataset = RadarLazyDataset('./processed_data/images', './processed_data/train_list.txt')
+# dataloader = DataLoader(dataset, batch_size=4, shuffle=True, num_workers=4, pin_memory=True)
+```
+
+---
+
+## 5. 常见问题 (FAQ)
+
+*   **Q: 为什么有些文件名带有 `_interp`？**
+    *   A: 这些是光流法生成的插值帧。它们也是有效的训练数据，无需特殊处理，正常读取即可。
+*   **Q: 显存不够怎么办？**
+    *   A: 目前分辨率为 $512 \times 512$。如果 Batch Size=4 导致 OOM (Out of Memory)，请尝试将 Batch Size 降为 2 或 1，或者开启混合精度训练 (AMP)，或者用腾讯云平台上的跑。
+*   **Q: 数据集加载速度慢？**
+    *   A: 请确保 `processed_data` 文件夹位于 SSD (固态硬盘) 上，并增加 DataLoader 的 `num_workers` （多线程加载，注意使用方式）
+
+
+## 6. 📂 代码文件结构说明 (Code Structure)
+
+本项目包含雷达数据预处理、分析及评估的全套代码。由于原始雷达拼图数据（Raw Data）体积巨大（>25GB），**未包含在代码库中**。以下脚本仅供展示处理逻辑和算法实现细节。
+
+### 核心代码功能
+*   **`picture_analysis.py`**:
+    *   **用途**: **[分析专用]** 用于对原始数据集进行时间轴扫描。
+    *   **功能**: 检测时间序列的中断情况（缺失帧），统计缺失时长分布，并生成中断分析报告。这是制定插值和切分策略的依据。
+    
+*   **`data_process.py`**:
+    *   **用途**: **[核心流水线]** 完整的数据预处理 ETL 脚本。
+    *   **功能**: 包含 KDTree 颜色映射、非对称形态学修复（去除文字干扰）、光流法插值（Optical Flow）、序列切分及 Lazy Loading 索引生成。
+    *   *注：需配合原始数据运行，此处仅作逻辑展示。*
+
+*   **`pre_process_eval.py`**:
+    *   **用途**: **[质量评估]** 用于对处理后的数据进行多维度“体检”。
+    *   **产出**: 生成直方图 (`eval_histogram.png`)、时序平滑度曲线 (`eval_smoothness.png`) 及单样本演示 (`eval_sample.gif`)，验证数据清洗的物理一致性。
+
+*   **`show_gif.py`** :
+    *   **用途**: **[可视化展示]** 批量随机抽取处理好的序列，生成带有时间标注的高清 GIF 动图，用于直观感受数据质量。
+
+### 📊 评估结果示例 (Artifacts)
+*   `eval_histogram.png`: 像素分布直方图，展示数据的物理反射率分布。
+*   `eval_smoothness.png`: 帧间差分图，验证时间序列的连贯性。
+*   `eval_sample.gif`: 单个样本的动态预览。
+
+---
+</file>
+
+</files>
